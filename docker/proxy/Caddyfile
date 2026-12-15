@@ -1,0 +1,53 @@
+# NEXUS AI — Production TLS Reverse Proxy Configuration (Caddy v2)
+# Usage:
+#   Set NEXUS_DOMAIN (e.g., app.your-domain.example) and ACME_EMAIL in root .env
+#   before starting the production overlay:
+#     docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Prerequisites:
+#   - Public DNS A/AAAA records for {$NEXUS_DOMAIN} must point to this host.
+#   - Ports 80/tcp (ACME HTTP-01 & redirect) and 443/tcp (HTTPS) reachable.
+#   - For private/custom PKI certs instead of ACME, mount read-only certs into
+#     /etc/caddy/certs and replace `tls {$ACME_EMAIL}` with:
+#       tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
+
+{
+	email {$ACME_EMAIL}
+}
+
+{$NEXUS_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+
+	# FastAPI backend routes (API v1, SSE streaming, liveness /health)
+	@backend_routes {
+		path /api/* /health
+	}
+	handle @backend_routes {
+		reverse_proxy backend:8000 {
+			# Preserve original Host for TrustedHostMiddleware and disable response buffering for SSE
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+			transport http {
+				read_timeout 300s
+			}
+		}
+	}
+
+	# Next.js frontend
+	handle {
+		reverse_proxy frontend:3000 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}

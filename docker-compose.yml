@@ -1,0 +1,200 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nexus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in root .env before starting Docker Compose}
+      POSTGRES_DB: ${POSTGRES_DB:-nexus_ai}
+      BI_READONLY_USER: ${BI_READONLY_USER:-nexus_readonly}
+      BI_READONLY_PASSWORD: ${BI_READONLY_PASSWORD:-}
+    # Exposed strictly on internal compose network (not bound to host ports)
+    expose:
+      - "5432"
+    volumes:
+      - nexus_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/01-init-bi-readonly.sh:/docker-entrypoint-initdb.d/01-init-bi-readonly.sh:ro
+    mem_limit: 512m
+    mem_reservation: 128m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexus} -d ${POSTGRES_DB:-nexus_ai}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  redis:
+    image: redis:7.4.2-alpine@sha256:02419de7eddf55aa5bcf49efb74e88fa8d931b4d77c07eff8a6b2144472b6952
+    restart: unless-stopped
+    stop_grace_period: 15s
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--save",
+        "60",
+        "1",
+        "--maxmemory",
+        "128mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    # Exposed strictly on internal compose network (not bound to host ports)
+    expose:
+      - "6379"
+    volumes:
+      - nexus_redisdata:/data
+    mem_limit: 256m
+    mem_reservation: 64m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    image: nexus-ai-backend:latest
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD_URL_ENCODED:?Set POSTGRES_PASSWORD_URL_ENCODED in root .env (URL-encoded POSTGRES_PASSWORD)}@postgres:5432/${POSTGRES_DB:-nexus_ai}
+      BI_READONLY_USER: ${BI_READONLY_USER:-nexus_readonly}
+      BI_READONLY_PASSWORD: ${BI_READONLY_PASSWORD:-}
+    command: ["sh", "-c", "alembic upgrade head && python -m app.database.bi_role --if-configured"]
+    mem_limit: 512m
+    mem_reservation: 128m
+    cpus: 1.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    image: nexus-ai-backend:latest
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+      - /home/appuser/.cache:rw,noexec,nosuid,size=32m
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD_URL_ENCODED:?Set POSTGRES_PASSWORD_URL_ENCODED in root .env (URL-encoded POSTGRES_PASSWORD)}@postgres:5432/${POSTGRES_DB:-nexus_ai}
+      BI_READONLY_DATABASE_URL: ${DOCKER_BI_READONLY_DATABASE_URL:-${BI_READONLY_PASSWORD_URL_ENCODED:+postgresql+psycopg://${BI_READONLY_USER:-nexus_readonly}:${BI_READONLY_PASSWORD_URL_ENCODED}@postgres:5432/${POSTGRES_DB:-nexus_ai}}}
+      CHROMA_PERSIST_DIRECTORY: /app/data/chroma
+      DEMO_APPROVAL_TOOL_ENABLED: ${DEMO_APPROVAL_TOOL_ENABLED:-false}
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      RATE_LIMIT_REDIS_URL: ${RATE_LIMIT_REDIS_URL:-redis://redis:6379/0}
+      RATE_LIMIT_REDIS_KEY_PREFIX: ${RATE_LIMIT_REDIS_KEY_PREFIX:-nexus:rl}
+      RATE_LIMIT_FAIL_MODE: ${RATE_LIMIT_FAIL_MODE:-closed}
+    ports:
+      - "8000:8000"
+    volumes:
+      - nexus_chroma:/app/data/chroma
+    mem_limit: 1024m
+    mem_reservation: 256m
+    cpus: 1.5
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000/api/v1}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /app/.next/cache:rw,noexec,nosuid,size=64m
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000/api/v1}
+    ports:
+      - "3000:3000"
+    mem_limit: 384m
+    mem_reservation: 128m
+    cpus: 0.75
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  nexus_pgdata:
+  nexus_chroma:
+  nexus_redisdata:
