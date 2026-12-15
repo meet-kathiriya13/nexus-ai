@@ -6,7 +6,7 @@ import secrets
 import psycopg
 import pytest
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import InternalError, OperationalError, ProgrammingError
 
 from app.core.config import Settings
 from app.core.exceptions import ServiceUnavailableError
@@ -93,22 +93,26 @@ def test_live_postgres_bi_readonly_role_enforces_least_privilege() -> None:
         assert int(res.rows[0]["cnt"]) >= 12
 
         # 2–5. Direct PostgreSQL engine rejects writes and restricted internal tables
+        write_statements = (
+            "INSERT INTO customers (company_name, segment, region, industry) "
+            "VALUES ('BlockedCo', 'SMB', 'US', 'Tech')",
+            "UPDATE products SET unit_price = 0.01",
+            "DELETE FROM order_items",
+        )
         with ro_engine.connect() as conn:
-            with pytest.raises((ProgrammingError, OperationalError)):
-                conn.execute(
-                    text(
-                        "INSERT INTO customers (company_name, segment, region, industry) "
-                        "VALUES ('BlockedCo', 'SMB', 'US', 'Tech')"
-                    )
-                )
+            # Default role setting enforces read-only transactions first (ReadOnlySqlTransaction).
+            for write_sql in write_statements:
+                with pytest.raises(InternalError) as ro_exc:
+                    conn.execute(text(write_sql))
+                assert isinstance(ro_exc.value.orig, psycopg.errors.ReadOnlySqlTransaction)
                 conn.rollback()
 
-            with pytest.raises((ProgrammingError, OperationalError)):
-                conn.execute(text("UPDATE products SET unit_price = 0.01"))
-                conn.rollback()
-
-            with pytest.raises((ProgrammingError, OperationalError)):
-                conn.execute(text("DELETE FROM order_items"))
+            # Even in an explicit READ WRITE transaction, table ACLs independently deny writes.
+            for write_sql in write_statements:
+                conn.execute(text("SET TRANSACTION READ WRITE"))
+                with pytest.raises(ProgrammingError) as priv_exc:
+                    conn.execute(text(write_sql))
+                assert isinstance(priv_exc.value.orig, psycopg.errors.InsufficientPrivilege)
                 conn.rollback()
 
             for blocked_table in (
