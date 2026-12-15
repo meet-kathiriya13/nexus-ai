@@ -224,7 +224,7 @@ def provision_bi_readonly_role(
             "role": safe_role,
             "database": safe_db,
             "schema": safe_schema,
-            "created": not existed,
+            "role_created": not existed,
             "granted_tables": granted,
             "missing_tables": missing,
         },

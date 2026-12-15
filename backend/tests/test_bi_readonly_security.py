@@ -306,12 +306,39 @@ def test_provision_bi_readonly_role_generates_least_privilege_ddl_and_rejects_ba
             database_name="nexus_ai",
         )
 
-    result = provision_bi_readonly_role(
-        _FakeConn(),  # type: ignore[arg-type]
-        role_name="nexus_readonly",
-        role_password="StrongSyntheticRoPass!2026",
-        database_name="nexus_ai",
-        owner_role="nexus",
+    from app.database import bi_role as bi_role_module
+
+    captured_records: list[logging.LogRecord] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_records.append(record)
+
+    capture_handler = _CaptureHandler(level=logging.INFO)
+    bi_logger = bi_role_module.logger
+    previous_level = bi_logger.level
+    previous_disabled = bi_logger.disabled
+    bi_logger.addHandler(capture_handler)
+    bi_logger.disabled = False
+    if bi_logger.level == logging.NOTSET or bi_logger.level > logging.INFO:
+        bi_logger.setLevel(logging.INFO)
+    try:
+        result = provision_bi_readonly_role(
+            _FakeConn(),  # type: ignore[arg-type]
+            role_name="nexus_readonly",
+            role_password="StrongSyntheticRoPass!2026",
+            database_name="nexus_ai",
+            owner_role="nexus",
+        )
+    finally:
+        bi_logger.removeHandler(capture_handler)
+        bi_logger.setLevel(previous_level)
+        bi_logger.disabled = previous_disabled
+
+    assert any(
+        getattr(rec, "role_created", None) is True
+        and "Provisioned least-privilege BI read-only role" in rec.getMessage()
+        for rec in captured_records
     )
     assert result.created is True
     assert result.granted_tables == ("customers", "products", "orders", "order_items")
